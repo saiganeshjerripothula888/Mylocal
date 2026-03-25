@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
@@ -89,6 +90,8 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: Optional[float] = None
+    quantity_on_hand: Optional[int] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -111,6 +114,34 @@ class PurchaseOrder(BaseModel):
     status: str
     created_date: str
     notes: Optional[str] = None
+
+class RestockingRecommendation(BaseModel):
+    item_sku: str
+    item_name: str
+    trend: str
+    current_demand: int
+    forecasted_demand: int
+    demand_gap: int
+    quantity_on_hand: int
+    unit_cost: float
+    recommended_quantity: int
+    line_cost: float
+
+class RestockingOrderItem(BaseModel):
+    item_sku: str
+    item_name: str
+    quantity: int
+    unit_cost: float
+
+class CreateRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+    total_cost: float
+    budget: float
+
+# In-memory store for submitted restocking orders
+submitted_restock_orders = []
+
+TREND_PRIORITY = {'increasing': 0, 'stable': 1, 'decreasing': 2}
 
 class CreatePurchaseOrderRequest(BaseModel):
     backlog_item_id: str
@@ -303,6 +334,70 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations", response_model=List[RestockingRecommendation])
+def get_restocking_recommendations():
+    """Get prioritized restocking recommendations based on demand forecasts"""
+    recommendations = []
+    for f in demand_forecasts:
+        qty_on_hand = f.get('quantity_on_hand', 0)
+        unit_cost = f.get('unit_cost', 0)
+        demand_gap = max(0, f['forecasted_demand'] - qty_on_hand)
+        recommendations.append({
+            'item_sku': f['item_sku'],
+            'item_name': f['item_name'],
+            'trend': f['trend'],
+            'current_demand': f['current_demand'],
+            'forecasted_demand': f['forecasted_demand'],
+            'demand_gap': demand_gap,
+            'quantity_on_hand': qty_on_hand,
+            'unit_cost': unit_cost,
+            'recommended_quantity': demand_gap,
+            'line_cost': round(demand_gap * unit_cost, 2)
+        })
+    recommendations.sort(key=lambda r: (TREND_PRIORITY.get(r['trend'], 9), -r['demand_gap']))
+    return recommendations
+
+@app.post("/api/restocking/orders")
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order"""
+    now = datetime.now()
+    delivery_date = now + timedelta(days=14)
+
+    order_num = len(orders) + len(submitted_restock_orders) + 1
+    order_id = f"rst-{order_num}"
+    order_number = f"RST-2025-{order_num:04d}"
+
+    order_items = [
+        {"sku": item.item_sku, "name": item.item_name,
+         "quantity": item.quantity, "unit_price": item.unit_cost}
+        for item in request.items
+    ]
+
+    new_order = {
+        "id": order_id,
+        "order_number": order_number,
+        "customer": "Internal Restocking",
+        "items": order_items,
+        "status": "Processing",
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "expected_delivery": delivery_date.strftime("%Y-%m-%dT%H:%M:%S"),
+        "total_value": round(request.total_cost, 2),
+        "actual_delivery": None,
+        "warehouse": None,
+        "category": None,
+        "is_restock_order": True
+    }
+
+    submitted_restock_orders.append(new_order)
+    orders.append(new_order)
+
+    return new_order
+
+@app.get("/api/restocking/orders")
+def get_restocking_orders():
+    """Get all submitted restocking orders"""
+    return submitted_restock_orders
 
 if __name__ == "__main__":
     import uvicorn
